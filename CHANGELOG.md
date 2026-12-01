@@ -4,6 +4,21 @@ All notable changes and architectural milestones of `abs-edge-cache` are documen
 
 ---
 
+## [1.1.1] - 2026-12-01
+
+### Security
+- **Origin-Verified Identity (`resolveIdentity()` via `/api/me`):** Removed unverified `userOf()` JWT payload decoding and arbitrary-`2xx` `markValid()` blessing. Token identity (`userId`, `type`, and library/content permissions) is now resolved from `ORIGIN`'s `/api/me` response and cached per token hash in `/__edge/v/<hash>` (`900s`), preventing forged JWT claims from poisoning cache keys even when `VERIFY_JWT="no"`.
+- **Per-User Cover & Author Image Isolation:** Covers (`/api/items/:id/cover`) and author images (`/api/authors/:id/image`) are no longer treated as public when `VERIFY_JWT="no"`, and are keyed per user (`c|u|<userId>|...`) unless `/api/me` confirms full content visibility (`accessAllLibraries === true`, `accessExplicitContent === true`, and `accessAllTags === true`).
+- **Admin-Only `/__abs-cache/status`:** `/__abs-cache/status` now requires `type === "admin"` or `"root"` from `/api/me` and returns `403 Forbidden` for non-admin users (and fails closed with `403` if `/api/me` cache is cold while `ORIGIN` is offline).
+- **Encrypted Offline Progress Queue Tokens:** `queueOfflineProgressWrite()` now encrypts stored `authorization`, `cookie`, and `content-type` headers with AES-GCM (derived from `PROGRESS_ENC_KEY` or `JWT_SECRET`) before sending to `abs-warm`, and refuses to queue plaintext credentials when no encryption secret is configured.
+
+### Fixed
+- **Single-File Book Download Exact Match:** Removed the `mapObj.count === 1` fallback to `track-1` in `serveDownloadFromCacheIfPresent()`, preventing PDFs, EPUBs, and covers on single-audio-file books from returning the `.m4b` audio instead of falling through to `ORIGIN`.
+- **Stale-After-Write Timestamp Race:** `store()` now stamps `x-cached-at` at `fetchStartedAt` (captured before `fetch()` starts in both `handleFetch()` and background SWR `refresh()`), so an in-flight `GET` overtaken by a mid-fetch progress write is invalidated rather than cached as fresh.
+- **Offline Progress Queue Stale Replay & `4xx` Handling:** `worker.queue` now checks `GET /api/me/progress/:itemId` before replaying and skips stale entries (`lastUpdate > queuedAt`, or `isFinished === true` when the queued write does not mark finished). Expired-session `404` responses on `/api/session/:sid/(sync|close)` fall back to `PATCH /api/me/progress/:itemId`, and unrecoverable `4xx` failures are logged and recorded in KV (`progerr:...`) instead of being silently dropped.
+
+---
+
 ## [1.1.0] - 2026-11-25
 
 ### Added

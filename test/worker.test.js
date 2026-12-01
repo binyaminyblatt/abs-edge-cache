@@ -304,10 +304,19 @@ test("MAX_LOGIN_ATTEMPTS rate-limits repeated failed logins with 429", async () 
 });
 
 test("VERIFY_JWT rejects forged tokens and accepts valid HS256 JWTs", async () => {
-  installGlobals(async () => new Response(JSON.stringify({ libraries: [] }), {
-    status: 200,
-    headers: { "content-type": "application/json" }
-  }));
+  installGlobals(async (req) => {
+    const url = typeof req === "string" ? req : req.url;
+    if (url.endsWith("/api/me")) {
+      return new Response(JSON.stringify({ id: "u1", type: "admin", permissions: { accessAllLibraries: true } }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }
+    return new Response(JSON.stringify({ libraries: [] }), {
+      status: 200,
+      headers: { "content-type": "application/json" }
+    });
+  });
   const secret = "super-secret-abs-key";
   const env = makeEnv({ VERIFY_JWT: "yes", JWT_SECRET: secret });
   const ctx = makeCtx();
@@ -410,6 +419,9 @@ test("offline progress writes are queued and replayed when origin recovers, whil
   assert.equal(syncRes.headers.get("x-abs-cache"), "QUEUED-OFFLINE");
   assert.equal(env.WARM.sent.length, 1);
   assert.equal(env.WARM.sent[0].type, "progress");
+  assert.equal(env.WARM.sent[0].headers, undefined);
+  assert.ok(env.WARM.sent[0].encryptedHeaders && env.WARM.sent[0].encryptedHeaders.ct);
+  assert.ok(!JSON.stringify(env.WARM.sent[0]).includes(validJwt));
 
   // Non-progress POST while origin is down -> NOT queued, passes through 503
   const playRes = await worker.fetch(new Request("https://edge.example.com/api/items/b1/play", {
@@ -729,4 +741,364 @@ test("PREWARM_IN_PROGRESS=yes pre-warms active chapter on items-in-progress with
   for (const [k, v] of envOn.KV.store.entries()) {
     assert.ok(!String(k).includes("secret-user-token-on") && !String(v).includes("secret-user-token-on"));
   }
+});
+
+test("single-file book download requires exact file match and does not fall back to track-1 for PDF/epub/cover", async () => {
+  installGlobals(async (req) => {
+    const url = typeof req === "string" ? req : req.url;
+    if (url.endsWith("/api/me")) {
+      return new Response(JSON.stringify({ id: "u1", type: "user" }), { status: 200 });
+    }
+    if (url.includes("/api/items/b1/file/ino_m4b")) {
+      return new Response("A", { status: 206, headers: { "content-range": "bytes 0-0/9" } });
+    }
+    if (url.includes("/api/items/b1/file/ino_pdf/download")) {
+      return new Response("PDF-BYTES", { status: 200, headers: { "content-type": "application/pdf" } });
+    }
+    if (url.includes("/s/item/b1/supplement.epub")) {
+      return new Response("EPUB-BYTES", { status: 200, headers: { "content-type": "application/epub+zip" } });
+    }
+    return new Response("ok", { status: 200 });
+  });
+
+  const env = makeEnv();
+  const ctx = makeCtx();
+  await env.CACHE.put("b1/track-1", Buffer.from("M4B-AUDIO"), {
+    httpMetadata: { contentType: "audio/mp4" }
+  });
+  await env.KV.put("itemmap:b1", JSON.stringify({
+    count: 1,
+    byIno: { ino_m4b: { key: "b1/track-1", mime: "audio/mp4", filename: "book.m4b" } },
+    byFile: { "book.m4b": { key: "b1/track-1", mime: "audio/mp4", filename: "book.m4b" } }
+  }));
+
+  // Requesting the actual m4b file hits R2
+  const m4bRes = await worker.fetch(new Request("https://edge.example.com/api/items/b1/file/ino_m4b/download", {
+    headers: { authorization: "Bearer tok1" }
+  }), env, ctx);
+  assert.equal(m4bRes.status, 200);
+  assert.equal(m4bRes.headers.get("x-abs-cache"), "HIT");
+  assert.equal(await m4bRes.text(), "M4B-AUDIO");
+
+  // Requesting a PDF by ino must NOT return track-1 audio
+  const pdfRes = await worker.fetch(new Request("https://edge.example.com/api/items/b1/file/ino_pdf/download", {
+    headers: { authorization: "Bearer tok1" }
+  }), env, ctx);
+  assert.equal(pdfRes.status, 200);
+  assert.equal(pdfRes.headers.get("x-abs-cache"), "MISS-NO-STORE");
+  assert.equal(await pdfRes.text(), "PDF-BYTES");
+
+  // Requesting an epub by filename must NOT return track-1 audio
+  const epubRes = await worker.fetch(new Request("https://edge.example.com/s/item/b1/supplement.epub", {
+    headers: { authorization: "Bearer tok1" }
+  }), env, ctx);
+  assert.equal(epubRes.status, 200);
+  assert.equal(epubRes.headers.get("x-abs-cache"), "MISS-NO-STORE");
+  assert.equal(await epubRes.text(), "EPUB-BYTES");
+});
+
+test("VERIFY_JWT=no derives userId from origin /api/me and ignores forged JWT claims", async () => {
+  installGlobals(async (req, opts) => {
+    const url = typeof req === "string" ? req : req.url;
+    const hdrs = typeof req === "string" ? new Headers(opts && opts.headers) : req.headers;
+    const auth = hdrs.get("authorization") || "";
+    if (url.endsWith("/api/me")) {
+      if (auth.includes("tok-a")) {
+        return new Response(JSON.stringify({ id: "user-a", type: "user" }), { status: 200 });
+      }
+      if (auth.includes("tok-b")) {
+        return new Response(JSON.stringify({ id: "user-b", type: "user" }), { status: 200 });
+      }
+      return new Response("Unauthorized", { status: 401 });
+    }
+    if (url.endsWith("/api/me/items-in-progress")) {
+      const who = auth.includes("tok-a") ? "A" : "B";
+      return new Response(JSON.stringify({ user: who }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }
+    return new Response("ok", { status: 200 });
+  });
+
+  const env = makeEnv({ VERIFY_JWT: "no" });
+  const ctx = makeCtx();
+  const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+  // Both tokens have unverified JWT payload claiming userId: "user-a"
+  const tokA = `${b64u({ alg: "HS256" })}.${b64u({ userId: "user-a" })}.tok-a`;
+  const tokB = `${b64u({ alg: "HS256" })}.${b64u({ userId: "user-a" })}.tok-b`;
+  const forgedBad = `${b64u({ alg: "HS256" })}.${b64u({ userId: "user-a" })}.bad`;
+
+  // Arbitrary 200 on /api/ping must NOT bless forgedBad
+  await worker.fetch(new Request("https://edge.example.com/api/ping", {
+    headers: { authorization: `Bearer ${forgedBad}` }
+  }), env, ctx);
+  await ctx.flush();
+
+  const resA = await worker.fetch(new Request("https://edge.example.com/api/me/items-in-progress", {
+    headers: { authorization: `Bearer ${tokA}` }
+  }), env, ctx);
+  await ctx.flush();
+  assert.equal((await resA.json()).user, "A");
+
+  // User B with a forged userId="user-a" claim must NOT hit User A's cache
+  const resB = await worker.fetch(new Request("https://edge.example.com/api/me/items-in-progress", {
+    headers: { authorization: `Bearer ${tokB}` }
+  }), env, ctx);
+  await ctx.flush();
+  assert.equal(resB.headers.get("x-abs-cache"), "MISS");
+  assert.equal((await resB.json()).user, "B");
+
+  // Invalid token that origin /api/me rejects must not receive User A's cached data
+  const resBad = await worker.fetch(new Request("https://edge.example.com/api/me/items-in-progress", {
+    headers: { authorization: `Bearer ${forgedBad}` }
+  }), env, ctx);
+  assert.notEqual(resBad.headers.get("x-abs-cache"), "HIT");
+});
+
+test("covers are isolated per user on restricted libraries and shared for accessAllLibraries users", async () => {
+  let coverOriginCalls = 0;
+  installGlobals(async (req, opts) => {
+    const url = typeof req === "string" ? req : req.url;
+    const hdrs = typeof req === "string" ? new Headers(opts && opts.headers) : req.headers;
+    const auth = hdrs.get("authorization") || "";
+    if (url.endsWith("/api/me")) {
+      if (auth === "Bearer restricted-a") {
+        return new Response(JSON.stringify({ id: "ra", type: "user", permissions: { accessAllLibraries: false } }), { status: 200 });
+      }
+      if (auth === "Bearer restricted-b") {
+        return new Response(JSON.stringify({ id: "rb", type: "user", permissions: { accessAllLibraries: false } }), { status: 200 });
+      }
+      if (auth === "Bearer all-c") {
+        return new Response(JSON.stringify({ id: "ac", type: "user", permissions: { accessAllLibraries: true, accessExplicitContent: true, accessAllTags: true } }), { status: 200 });
+      }
+      if (auth === "Bearer all-d") {
+        return new Response(JSON.stringify({ id: "ad", type: "admin", permissions: { accessAllLibraries: true, accessExplicitContent: true, accessAllTags: true } }), { status: 200 });
+      }
+      if (auth === "Bearer no-explicit") {
+        return new Response(JSON.stringify({ id: "ne", type: "user", permissions: { accessAllLibraries: true, accessExplicitContent: false, accessAllTags: true } }), { status: 200 });
+      }
+      if (auth === "Bearer tag-restricted") {
+        return new Response(JSON.stringify({ id: "tr", type: "user", permissions: { accessAllLibraries: true, accessExplicitContent: true, accessAllTags: false } }), { status: 200 });
+      }
+    }
+    if (url.endsWith("/api/items/b1/cover")) {
+      coverOriginCalls++;
+      if (auth === "Bearer restricted-b" || auth === "Bearer no-explicit" || auth === "Bearer tag-restricted") {
+        return new Response("Forbidden", { status: 403 });
+      }
+      return new Response("IMG-" + coverOriginCalls, { status: 200, headers: { "content-type": "image/jpeg" } });
+    }
+    return new Response("ok", { status: 200 });
+  });
+
+  const env = makeEnv();
+  const ctx = makeCtx();
+
+  // Restricted user A caches cover under A's key
+  const covA = await worker.fetch(new Request("https://edge.example.com/api/items/b1/cover", {
+    headers: { authorization: "Bearer restricted-a" }
+  }), env, ctx);
+  await ctx.flush();
+  assert.equal(covA.status, 200);
+  assert.equal(covA.headers.get("x-abs-cache"), "MISS");
+
+  // Restricted user B must NOT get A's cached cover; goes to origin and gets 403
+  const covB = await worker.fetch(new Request("https://edge.example.com/api/items/b1/cover", {
+    headers: { authorization: "Bearer restricted-b" }
+  }), env, ctx);
+  assert.equal(covB.status, 403);
+
+  // User C (accessAllLibraries: true) caches in shared all-libraries bucket
+  const covC = await worker.fetch(new Request("https://edge.example.com/api/items/b1/cover", {
+    headers: { authorization: "Bearer all-c" }
+  }), env, ctx);
+  await ctx.flush();
+  assert.equal(covC.status, 200);
+  assert.equal(covC.headers.get("x-abs-cache"), "MISS");
+
+  // User D (full access) hits the shared all-libraries cover cache
+  const covD = await worker.fetch(new Request("https://edge.example.com/api/items/b1/cover", {
+    headers: { authorization: "Bearer all-d" }
+  }), env, ctx);
+  assert.equal(covD.status, 200);
+  assert.equal(covD.headers.get("x-abs-cache"), "HIT");
+
+  // User with accessAllLibraries=true but accessExplicitContent=false must NOT hit shared cover cache
+  const covNoExp = await worker.fetch(new Request("https://edge.example.com/api/items/b1/cover", {
+    headers: { authorization: "Bearer no-explicit" }
+  }), env, ctx);
+  assert.equal(covNoExp.status, 403);
+
+  // User with accessAllLibraries=true but accessAllTags=false must NOT hit shared cover cache
+  const covNoTag = await worker.fetch(new Request("https://edge.example.com/api/items/b1/cover", {
+    headers: { authorization: "Bearer tag-restricted" }
+  }), env, ctx);
+  assert.equal(covNoTag.status, 403);
+});
+
+test("/__abs-cache/status requires admin role (returns 403 for regular users, 200 for admin)", async () => {
+  installGlobals(async (req, opts) => {
+    const url = typeof req === "string" ? req : req.url;
+    const hdrs = typeof req === "string" ? new Headers(opts && opts.headers) : req.headers;
+    const auth = hdrs.get("authorization") || "";
+    if (url.endsWith("/api/me")) {
+      if (auth === "Bearer user-tok") {
+        return new Response(JSON.stringify({ id: "u1", type: "user" }), { status: 200 });
+      }
+      if (auth === "Bearer admin-tok") {
+        return new Response(JSON.stringify({ id: "a1", type: "admin" }), { status: 200 });
+      }
+    }
+    return new Response("Unauthorized", { status: 401 });
+  });
+
+  const env = makeEnv();
+  const ctx = makeCtx();
+
+  const noAuth = await worker.fetch(new Request("https://edge.example.com/__abs-cache/status"), env, ctx);
+  assert.equal(noAuth.status, 401);
+
+  const userRes = await worker.fetch(new Request("https://edge.example.com/__abs-cache/status", {
+    headers: { authorization: "Bearer user-tok" }
+  }), env, ctx);
+  assert.equal(userRes.status, 403);
+
+  const adminRes = await worker.fetch(new Request("https://edge.example.com/__abs-cache/status", {
+    headers: { authorization: "Bearer admin-tok" }
+  }), env, ctx);
+  assert.equal(adminRes.status, 200);
+  const body = await adminRes.json();
+  assert.equal(body.freeTierGuard, "yes");
+});
+
+test("x-cached-at is stamped at fetch start so mid-fetch progress writes invalidate stale GET", async () => {
+  let version = 1;
+  installGlobals(async (req) => {
+    const url = typeof req === "string" ? req : req.url;
+    if (url.endsWith("/api/me")) {
+      return new Response(JSON.stringify({ id: "u1", type: "user" }), { status: 200 });
+    }
+    if (url.endsWith("/api/me/items-in-progress")) {
+      if (version === 1) {
+        // Simulate slow origin GET during which a progress PATCH arrives
+        await new Promise((r) => setTimeout(r, 40));
+        return new Response(JSON.stringify({ version: 1 }), {
+          status: 200,
+          headers: { "content-type": "application/json" }
+        });
+      }
+      return new Response(JSON.stringify({ version: 2 }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }
+    if (url.endsWith("/api/me/progress/b1")) {
+      version = 2;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return new Response("ok", { status: 200 });
+  });
+
+  const env = makeEnv();
+  // Prime /api/me cache so the concurrent test doesn't race on /api/me
+  const ctx0 = makeCtx();
+  await worker.fetch(new Request("https://edge.example.com/api/me", {
+    headers: { authorization: "Bearer u1-tok" }
+  }), env, ctx0);
+  await ctx0.flush();
+
+  const ctx1 = makeCtx();
+  const ctx2 = makeCtx();
+  const getPromise = worker.fetch(new Request("https://edge.example.com/api/me/items-in-progress", {
+    headers: { authorization: "Bearer u1-tok" }
+  }), env, ctx1);
+
+  await new Promise((r) => setTimeout(r, 15));
+  const patchRes = await worker.fetch(new Request("https://edge.example.com/api/me/progress/b1", {
+    method: "PATCH",
+    headers: { authorization: "Bearer u1-tok", "content-type": "application/json" },
+    body: JSON.stringify({ currentTime: 100 })
+  }), env, ctx2);
+  assert.equal(patchRes.status, 200);
+  await ctx2.flush();
+
+  const slowGetRes = await getPromise;
+  assert.equal((await slowGetRes.json()).version, 1);
+  await ctx1.flush();
+
+  // Subsequent GET must NOT serve version 1 from cache because fetch started before PATCH
+  const ctx3 = makeCtx();
+  const freshRes = await worker.fetch(new Request("https://edge.example.com/api/me/items-in-progress", {
+    headers: { authorization: "Bearer u1-tok" }
+  }), env, ctx3);
+  assert.equal(freshRes.headers.get("x-abs-cache"), "MISS");
+  assert.equal((await freshRes.json()).version, 2);
+});
+
+test("offline progress queue skips stale entries and falls back to PATCH /api/me/progress on 404 session", async () => {
+  let originStatus = 503;
+  let originProgress = { lastUpdate: 0, isFinished: false };
+  let sessionSyncStatus = 404;
+  const replayed = [];
+  installGlobals(async (req, opts) => {
+    const url = typeof req === "string" ? req : req.url;
+    const method = typeof req === "string" ? ((opts && opts.method) || "GET") : req.method;
+    if (originStatus >= 500) return new Response("Unavailable", { status: originStatus });
+    if (url.endsWith("/api/me/progress/b1") && method === "GET") {
+      return new Response(JSON.stringify(originProgress), { status: 200 });
+    }
+    if (url.endsWith("/api/session/s1/sync") && method === "POST") {
+      return new Response("Session not found", { status: sessionSyncStatus });
+    }
+    const body = typeof req === "string" ? ((opts && opts.body) || "") : await req.text();
+    replayed.push({ url, method, body });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  });
+
+  const secret = "offline-enc-secret";
+  const env = makeEnv({ VERIFY_JWT: "yes", JWT_SECRET: secret });
+  await env.KV.put("sess:s1", JSON.stringify({ item: "b1", userId: "u1", tracks: {} }));
+  const jwt = await signJwt({ userId: "u1", exp: Math.floor(Date.now() / 1000) + 3600 }, secret);
+
+  // Without encryption key, worker refuses to store plaintext tokens in queue
+  const noKeyEnv = makeEnv({ VERIFY_JWT: "no", JWT_SECRET: "" });
+  const noKeyRes = await worker.fetch(new Request("https://edge.example.com/api/me/progress/b1", {
+    method: "PATCH",
+    headers: { authorization: "Bearer tok", "content-type": "application/json" },
+    body: JSON.stringify({ currentTime: 100 })
+  }), noKeyEnv, makeCtx());
+  assert.equal(noKeyRes.status, 503);
+  assert.equal(noKeyEnv.WARM.sent.length, 0);
+
+  // Queue a session sync while origin is down
+  const qRes = await worker.fetch(new Request("https://edge.example.com/api/session/s1/sync", {
+    method: "POST",
+    headers: { authorization: `Bearer ${jwt}`, "content-type": "application/json" },
+    body: JSON.stringify({ currentTime: 500, duration: 500 })
+  }), env, makeCtx());
+  assert.equal(qRes.status, 200);
+  assert.equal(env.WARM.sent.length, 1);
+  const queuedMsg = env.WARM.sent[0];
+  assert.equal(queuedMsg.itemId, "b1");
+
+  // 1) Origin recovers, and another device already updated progress AFTER queuedAt -> skip stale entry
+  originStatus = 200;
+  originProgress = { lastUpdate: queuedMsg.queuedAt + 5000, isFinished: false };
+  let acked = 0;
+  await worker.queue({
+    messages: [{ body: queuedMsg, ack() { acked++; }, retry() {} }]
+  }, env);
+  assert.equal(acked, 1);
+  assert.equal(replayed.length, 0);
+
+  // 2) If origin has older lastUpdate and session expired (404), fallback PATCH /api/me/progress/b1 runs
+  originProgress = { lastUpdate: queuedMsg.queuedAt - 5000, isFinished: false };
+  await worker.queue({
+    messages: [{ body: queuedMsg, ack() { acked++; }, retry() {} }]
+  }, env);
+  assert.equal(acked, 2);
+  assert.equal(replayed.length, 1);
+  assert.equal(replayed[0].method, "PATCH");
+  assert.ok(replayed[0].url.endsWith("/api/me/progress/b1"));
 });
