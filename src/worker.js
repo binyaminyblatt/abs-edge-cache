@@ -393,12 +393,19 @@ function identityFromMePayload(me, fallbackUserId) {
   var userId = String((me && me.id) || "") || fallbackUserId || "";
   var userType = String((me && me.type) || "").toLowerCase();
   var isAdmin = (userType === "admin" || userType === "root");
-  var accessAllLibraries = Boolean(me && me.permissions && me.permissions.accessAllLibraries === true);
+  var perms = (me && me.permissions) || {};
+  var accessAllLibraries = Boolean(perms.accessAllLibraries === true);
+  var canShareCovers = Boolean(
+    accessAllLibraries &&
+    perms.accessExplicitContent === true &&
+    perms.accessAllTags === true
+  );
   return {
     userId: userId,
     type: userType,
     isAdmin: isAdmin,
-    accessAllLibraries: accessAllLibraries
+    accessAllLibraries: accessAllLibraries,
+    canShareCovers: canShareCovers
   };
 }
 
@@ -409,7 +416,8 @@ async function storeIdentityCache(url, ch, ident) {
       userId: ident.userId,
       type: ident.type,
       isAdmin: ident.isAdmin,
-      accessAllLibraries: ident.accessAllLibraries
+      accessAllLibraries: ident.accessAllLibraries,
+      canShareCovers: ident.canShareCovers
     }), {
       headers: {
         "content-type": "application/json",
@@ -469,6 +477,7 @@ async function resolveIdentity(env, request, url) {
           type: cached.type || "",
           isAdmin: Boolean(cached.isAdmin),
           accessAllLibraries: Boolean(cached.accessAllLibraries),
+          canShareCovers: Boolean(cached.canShareCovers),
           tokenHash: ch
         };
       }
@@ -490,6 +499,7 @@ async function resolveIdentity(env, request, url) {
         type: ident.type,
         isAdmin: ident.isAdmin,
         accessAllLibraries: ident.accessAllLibraries,
+        canShareCovers: ident.canShareCovers,
         tokenHash: ch
       };
     }
@@ -500,6 +510,7 @@ async function resolveIdentity(env, request, url) {
         type: "",
         isAdmin: false,
         accessAllLibraries: false,
+        canShareCovers: false,
         tokenHash: ch,
         originDown: true
       };
@@ -513,6 +524,7 @@ async function resolveIdentity(env, request, url) {
         type: "",
         isAdmin: false,
         accessAllLibraries: false,
+        canShareCovers: false,
         tokenHash: ch,
         originDown: true
       };
@@ -649,7 +661,7 @@ async function edgeLookup(request, env, ctx, url, cp, kind) {
     var valid = isPublicKind ? true : Boolean(ident && ident.valid);
     var cache = caches.default, base = url.origin + "/__edge/";
     var user = (ident && ident.valid) ? (ident.userId || ident.tokenHash) : "anon";
-    var coverPrefix = (ident && ident.valid && ident.accessAllLibraries) ? "c|all|" : ("c|u|" + user + "|");
+    var coverPrefix = (ident && ident.valid && ident.canShareCovers) ? "c|all|" : ("c|u|" + user + "|");
     var prefix = kind === "cover" ? coverPrefix
       : (kind === "asset" ? "a|"
       : (kind === "rss" ? "r|"

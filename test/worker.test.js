@@ -867,15 +867,21 @@ test("covers are isolated per user on restricted libraries and shared for access
         return new Response(JSON.stringify({ id: "rb", type: "user", permissions: { accessAllLibraries: false } }), { status: 200 });
       }
       if (auth === "Bearer all-c") {
-        return new Response(JSON.stringify({ id: "ac", type: "user", permissions: { accessAllLibraries: true } }), { status: 200 });
+        return new Response(JSON.stringify({ id: "ac", type: "user", permissions: { accessAllLibraries: true, accessExplicitContent: true, accessAllTags: true } }), { status: 200 });
       }
       if (auth === "Bearer all-d") {
-        return new Response(JSON.stringify({ id: "ad", type: "admin", permissions: { accessAllLibraries: true } }), { status: 200 });
+        return new Response(JSON.stringify({ id: "ad", type: "admin", permissions: { accessAllLibraries: true, accessExplicitContent: true, accessAllTags: true } }), { status: 200 });
+      }
+      if (auth === "Bearer no-explicit") {
+        return new Response(JSON.stringify({ id: "ne", type: "user", permissions: { accessAllLibraries: true, accessExplicitContent: false, accessAllTags: true } }), { status: 200 });
+      }
+      if (auth === "Bearer tag-restricted") {
+        return new Response(JSON.stringify({ id: "tr", type: "user", permissions: { accessAllLibraries: true, accessExplicitContent: true, accessAllTags: false } }), { status: 200 });
       }
     }
     if (url.endsWith("/api/items/b1/cover")) {
       coverOriginCalls++;
-      if (auth === "Bearer restricted-b") {
+      if (auth === "Bearer restricted-b" || auth === "Bearer no-explicit" || auth === "Bearer tag-restricted") {
         return new Response("Forbidden", { status: 403 });
       }
       return new Response("IMG-" + coverOriginCalls, { status: 200, headers: { "content-type": "image/jpeg" } });
@@ -908,12 +914,24 @@ test("covers are isolated per user on restricted libraries and shared for access
   assert.equal(covC.status, 200);
   assert.equal(covC.headers.get("x-abs-cache"), "MISS");
 
-  // User D (accessAllLibraries: true) hits the shared all-libraries cover cache
+  // User D (full access) hits the shared all-libraries cover cache
   const covD = await worker.fetch(new Request("https://edge.example.com/api/items/b1/cover", {
     headers: { authorization: "Bearer all-d" }
   }), env, ctx);
   assert.equal(covD.status, 200);
   assert.equal(covD.headers.get("x-abs-cache"), "HIT");
+
+  // User with accessAllLibraries=true but accessExplicitContent=false must NOT hit shared cover cache
+  const covNoExp = await worker.fetch(new Request("https://edge.example.com/api/items/b1/cover", {
+    headers: { authorization: "Bearer no-explicit" }
+  }), env, ctx);
+  assert.equal(covNoExp.status, 403);
+
+  // User with accessAllLibraries=true but accessAllTags=false must NOT hit shared cover cache
+  const covNoTag = await worker.fetch(new Request("https://edge.example.com/api/items/b1/cover", {
+    headers: { authorization: "Bearer tag-restricted" }
+  }), env, ctx);
+  assert.equal(covNoTag.status, 403);
 });
 
 test("/__abs-cache/status requires admin role (returns 403 for regular users, 200 for admin)", async () => {
