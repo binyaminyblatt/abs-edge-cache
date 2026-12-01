@@ -419,6 +419,9 @@ test("offline progress writes are queued and replayed when origin recovers, whil
   assert.equal(syncRes.headers.get("x-abs-cache"), "QUEUED-OFFLINE");
   assert.equal(env.WARM.sent.length, 1);
   assert.equal(env.WARM.sent[0].type, "progress");
+  assert.equal(env.WARM.sent[0].headers, undefined);
+  assert.ok(env.WARM.sent[0].encryptedHeaders && env.WARM.sent[0].encryptedHeaders.ct);
+  assert.ok(!JSON.stringify(env.WARM.sent[0]).includes(validJwt));
 
   // Non-progress POST while origin is down -> NOT queued, passes through 503
   const playRes = await worker.fetch(new Request("https://edge.example.com/api/items/b1/play", {
@@ -1031,4 +1034,71 @@ test("x-cached-at is stamped at fetch start so mid-fetch progress writes invalid
   }), env, ctx3);
   assert.equal(freshRes.headers.get("x-abs-cache"), "MISS");
   assert.equal((await freshRes.json()).version, 2);
+});
+
+test("offline progress queue skips stale entries and falls back to PATCH /api/me/progress on 404 session", async () => {
+  let originStatus = 503;
+  let originProgress = { lastUpdate: 0, isFinished: false };
+  let sessionSyncStatus = 404;
+  const replayed = [];
+  installGlobals(async (req, opts) => {
+    const url = typeof req === "string" ? req : req.url;
+    const method = typeof req === "string" ? ((opts && opts.method) || "GET") : req.method;
+    if (originStatus >= 500) return new Response("Unavailable", { status: originStatus });
+    if (url.endsWith("/api/me/progress/b1") && method === "GET") {
+      return new Response(JSON.stringify(originProgress), { status: 200 });
+    }
+    if (url.endsWith("/api/session/s1/sync") && method === "POST") {
+      return new Response("Session not found", { status: sessionSyncStatus });
+    }
+    const body = typeof req === "string" ? ((opts && opts.body) || "") : await req.text();
+    replayed.push({ url, method, body });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  });
+
+  const secret = "offline-enc-secret";
+  const env = makeEnv({ VERIFY_JWT: "yes", JWT_SECRET: secret });
+  await env.KV.put("sess:s1", JSON.stringify({ item: "b1", userId: "u1", tracks: {} }));
+  const jwt = await signJwt({ userId: "u1", exp: Math.floor(Date.now() / 1000) + 3600 }, secret);
+
+  // Without encryption key, worker refuses to store plaintext tokens in queue
+  const noKeyEnv = makeEnv({ VERIFY_JWT: "no", JWT_SECRET: "" });
+  const noKeyRes = await worker.fetch(new Request("https://edge.example.com/api/me/progress/b1", {
+    method: "PATCH",
+    headers: { authorization: "Bearer tok", "content-type": "application/json" },
+    body: JSON.stringify({ currentTime: 100 })
+  }), noKeyEnv, makeCtx());
+  assert.equal(noKeyRes.status, 503);
+  assert.equal(noKeyEnv.WARM.sent.length, 0);
+
+  // Queue a session sync while origin is down
+  const qRes = await worker.fetch(new Request("https://edge.example.com/api/session/s1/sync", {
+    method: "POST",
+    headers: { authorization: `Bearer ${jwt}`, "content-type": "application/json" },
+    body: JSON.stringify({ currentTime: 500, duration: 500 })
+  }), env, makeCtx());
+  assert.equal(qRes.status, 200);
+  assert.equal(env.WARM.sent.length, 1);
+  const queuedMsg = env.WARM.sent[0];
+  assert.equal(queuedMsg.itemId, "b1");
+
+  // 1) Origin recovers, and another device already updated progress AFTER queuedAt -> skip stale entry
+  originStatus = 200;
+  originProgress = { lastUpdate: queuedMsg.queuedAt + 5000, isFinished: false };
+  let acked = 0;
+  await worker.queue({
+    messages: [{ body: queuedMsg, ack() { acked++; }, retry() {} }]
+  }, env);
+  assert.equal(acked, 1);
+  assert.equal(replayed.length, 0);
+
+  // 2) If origin has older lastUpdate and session expired (404), fallback PATCH /api/me/progress/b1 runs
+  originProgress = { lastUpdate: queuedMsg.queuedAt - 5000, isFinished: false };
+  await worker.queue({
+    messages: [{ body: queuedMsg, ack() { acked++; }, retry() {} }]
+  }, env);
+  assert.equal(acked, 2);
+  assert.equal(replayed.length, 1);
+  assert.equal(replayed[0].method, "PATCH");
+  assert.ok(replayed[0].url.endsWith("/api/me/progress/b1"));
 });

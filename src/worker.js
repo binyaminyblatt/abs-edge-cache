@@ -33,6 +33,8 @@ var cachedBreakerState = null;
 var cachedBreakerAt = 0;
 var cachedHmacKey = null;
 var cachedHmacSecret = "";
+var cachedAesKey = null;
+var cachedAesSecret = "";
 
 function num(v, d) { var n = parseInt(v, 10); return isNaN(n) ? d : n; }
 
@@ -1327,23 +1329,103 @@ async function serveRssAudioFromCache(request, env, ctx, cp, slug, restPath) {
   } catch (e) { return { hit: null, bypassed: false, key: "" }; }
 }
 
+function getOfflineEncSecret(env) {
+  return String((env && (env.PROGRESS_ENC_KEY || env.JWT_SECRET)) || "").trim().replace(/^["']|["']$/g, "");
+}
+
+async function getAesGcmKey(secret) {
+  if (cachedAesKey && cachedAesSecret === secret) return cachedAesKey;
+  var digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode("abs-edge-cache:offline-progress:" + secret)
+  );
+  cachedAesKey = await crypto.subtle.importKey(
+    "raw",
+    digest,
+    { name: "AES-GCM" },
+    false,
+    ["encrypt", "decrypt"]
+  );
+  cachedAesSecret = secret;
+  return cachedAesKey;
+}
+
+function bytesToB64(bytes) {
+  var bin = "";
+  for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function b64ToBytes(b64) {
+  var bin = atob(b64);
+  var out = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function encryptOfflineHeaders(secret, headersObj) {
+  var key = await getAesGcmKey(secret);
+  var iv = crypto.getRandomValues(new Uint8Array(12));
+  var pt = new TextEncoder().encode(JSON.stringify(headersObj));
+  var ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, key, pt);
+  return { iv: bytesToB64(iv), ct: bytesToB64(new Uint8Array(ct)) };
+}
+
+async function decryptOfflineHeaders(secret, payload) {
+  var key = await getAesGcmKey(secret);
+  var iv = b64ToBytes(payload.iv);
+  var ct = b64ToBytes(payload.ct);
+  var pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv }, key, ct);
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+
+async function extractProgressItemId(env, cp, bodyText) {
+  var m = cp.match(/^\/api\/me\/progress\/([^/]+)$/);
+  if (m) return m[1];
+  if (bodyText) {
+    try {
+      var parsed = JSON.parse(bodyText);
+      if (parsed && parsed.libraryItemId) return String(parsed.libraryItemId);
+    } catch (e) {}
+  }
+  var sm = cp.match(/^\/api\/session\/([^/]+)\/(sync|close)$/);
+  if (sm && env.KV) {
+    try {
+      var raw = await env.KV.get("sess:" + sm[1]);
+      if (raw) {
+        var sess = JSON.parse(raw);
+        if (sess && sess.item) return String(sess.item);
+      }
+    } catch (e) {}
+  }
+  return "";
+}
+
 async function queueOfflineProgressWrite(env, request, url, cp, bodyText) {
   try {
     if (!env.WARM) return false;
-    if (!(await isCredentialValid(env, request, url))) return false;
+    var encSecret = getOfflineEncSecret(env);
+    if (!encSecret) return false;
+    var ident = await resolveIdentity(env, request, url);
+    if (!ident || !ident.valid) return false;
     var fwdHeaders = {};
     if (request.headers.get("authorization")) fwdHeaders["authorization"] = request.headers.get("authorization");
     if (request.headers.get("cookie")) fwdHeaders["cookie"] = request.headers.get("cookie");
     if (request.headers.get("content-type")) fwdHeaders["content-type"] = request.headers.get("content-type");
+    var encryptedHeaders = await encryptOfflineHeaders(encSecret, fwdHeaders);
+    var itemId = await extractProgressItemId(env, cp, bodyText);
+    var userId = ident.userId || ident.tokenHash || "";
     await env.WARM.send({
       type: "progress",
       method: request.method,
       pathWithSearch: url.pathname + url.search,
-      headers: fwdHeaders,
+      encryptedHeaders: encryptedHeaders,
       body: bodyText,
-      queuedAt: Date.now()
+      queuedAt: Date.now(),
+      userId: userId,
+      itemId: itemId
     });
-    await bumpProgressEpoch(env, request, url, url.origin + "/__edge/");
+    await bumpProgressEpoch(env, request, url, url.origin + "/__edge/", userId);
     return true;
   } catch (e) { return false; }
 }
@@ -1635,12 +1717,76 @@ export default {
       try {
         if (j && j.type === "progress") {
           var pOrigin = new URL(env.ORIGIN);
+          var encSecret = getOfflineEncSecret(env);
+          if (!encSecret || !j.encryptedHeaders) {
+            console.error("Offline progress entry missing encryption secret or encryptedHeaders; dropping.");
+            msg.ack();
+            continue;
+          }
+          var pHeaders;
+          try {
+            pHeaders = await decryptOfflineHeaders(encSecret, j.encryptedHeaders);
+          } catch (decErr) {
+            console.error("Failed to decrypt offline progress headers:", decErr && decErr.message ? decErr.message : decErr);
+            msg.ack();
+            continue;
+          }
+          if (j.itemId) {
+            var curResp = await fetch(new URL("/api/me/progress/" + encodeURIComponent(j.itemId), pOrigin).toString(), {
+              method: "GET",
+              headers: pHeaders,
+              cf: { cacheTtl: 0 }
+            });
+            if (isOriginDownStatus(curResp.status)) {
+              msg.retry();
+              continue;
+            }
+            if (curResp.ok) {
+              var curProg = null;
+              try { curProg = await curResp.json(); } catch (e) {}
+              if (curProg && typeof curProg.lastUpdate === "number" && curProg.lastUpdate > (j.queuedAt || 0)) {
+                msg.ack();
+                continue;
+              }
+              var bodyIsFinished = false;
+              if (j.body) {
+                try { bodyIsFinished = JSON.parse(j.body).isFinished === true; } catch (e) {}
+              }
+              if (curProg && curProg.isFinished === true && !bodyIsFinished) {
+                msg.ack();
+                continue;
+              }
+            }
+          }
           var pResp = await fetch(new URL(j.pathWithSearch, pOrigin).toString(), {
             method: j.method || "POST",
-            headers: j.headers || {},
+            headers: pHeaders,
             body: j.body || undefined
           });
-          if (pResp.ok || (pResp.status >= 400 && pResp.status < 500)) {
+          if (pResp.ok) {
+            msg.ack();
+          } else if (pResp.status === 404 && j.itemId && /^\/api\/session\/[^/]+\/(sync|close)$/.test(j.pathWithSearch)) {
+            var fbResp = await fetch(new URL("/api/me/progress/" + encodeURIComponent(j.itemId), pOrigin).toString(), {
+              method: "PATCH",
+              headers: pHeaders,
+              body: j.body || undefined
+            });
+            if (fbResp.ok) {
+              msg.ack();
+            } else if (fbResp.status >= 400 && fbResp.status < 500) {
+              console.warn("Offline progress fallback 4xx:", fbResp.status, j.itemId);
+              if (env.KV) {
+                await env.KV.put("progerr:" + (j.userId || "u") + ":" + j.itemId + ":" + Date.now(), JSON.stringify({ status: fbResp.status, path: j.pathWithSearch, queuedAt: j.queuedAt }), { expirationTtl: 604800 });
+              }
+              msg.ack();
+            } else {
+              msg.retry();
+            }
+          } else if (pResp.status >= 400 && pResp.status < 500) {
+            console.warn("Offline progress replay 4xx:", pResp.status, j.pathWithSearch);
+            if (env.KV) {
+              await env.KV.put("progerr:" + (j.userId || "u") + ":" + (j.itemId || "none") + ":" + Date.now(), JSON.stringify({ status: pResp.status, path: j.pathWithSearch, queuedAt: j.queuedAt }), { expirationTtl: 604800 });
+            }
             msg.ack();
           } else {
             msg.retry();
