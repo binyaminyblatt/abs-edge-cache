@@ -326,12 +326,6 @@ function parseJwtPayload(cred) {
   } catch (e) { return null; }
 }
 
-function userOf(cred) {
-  var j = parseJwtPayload(cred);
-  if (!j) return "";
-  return String(j.userId || j.id || j.sub || j.keyId || "");
-}
-
 async function getHmacKey(secret) {
   if (cachedHmacKey && cachedHmacSecret === secret) return cachedHmacKey;
   var keyBytes = new TextEncoder().encode(secret);
@@ -395,55 +389,141 @@ async function revokeToken(env, request, url) {
   } catch (e) {}
 }
 
-async function markValid(env, request, url) {
+function identityFromMePayload(me, fallbackUserId) {
+  var userId = String((me && me.id) || "") || fallbackUserId || "";
+  var userType = String((me && me.type) || "").toLowerCase();
+  var isAdmin = (userType === "admin" || userType === "root");
+  var accessAllLibraries = Boolean(me && me.permissions && me.permissions.accessAllLibraries === true);
+  return {
+    userId: userId,
+    type: userType,
+    isAdmin: isAdmin,
+    accessAllLibraries: accessAllLibraries
+  };
+}
+
+async function storeIdentityCache(url, ch, ident) {
+  try {
+    var k = url.origin + "/__edge/v/" + ch;
+    await caches.default.put(k, new Response(JSON.stringify({
+      userId: ident.userId,
+      type: ident.type,
+      isAdmin: ident.isAdmin,
+      accessAllLibraries: ident.accessAllLibraries
+    }), {
+      headers: {
+        "content-type": "application/json",
+        "cache-control": "max-age=900"
+      }
+    }));
+  } catch (e) {}
+}
+
+async function cacheIdentityFromMeResponse(env, request, url, resp) {
   try {
     var cred = credential(request, url);
     if (!cred) return;
+    var jwtUserId = "";
     if (isJwtVerifyEnabled(env)) {
       var v = await verifyJwtToken(env, cred);
       if (!v.valid) return;
+      jwtUserId = v.userId || "";
     }
     var ch = await sha16(cred);
     if (env.KV) {
       var rev = await env.KV.get("revoked:" + ch, { cacheTtl: 60 });
       if (rev) return;
     }
-    var k = url.origin + "/__edge/v/" + ch;
-    if (await caches.default.match(k)) return;
-    await caches.default.put(k, new Response("1", { headers: { "cache-control": "max-age=900" } }));
+    var me = await resp.json();
+    if (!me || typeof me !== "object") return;
+    var ident = identityFromMePayload(me, jwtUserId || ch);
+    await storeIdentityCache(url, ch, ident);
   } catch (e) {}
 }
 
-async function isCredentialValid(env, request, url) {
+async function resolveIdentity(env, request, url) {
   var cred = credential(request, url);
-  if (!cred) return false;
+  if (!cred) return { valid: false, reason: "missing_token" };
   var ch = await sha16(cred);
   if (env.KV) {
     var rev = await env.KV.get("revoked:" + ch, { cacheTtl: 60 });
-    if (rev) return false;
+    if (rev) return { valid: false, reason: "token_revoked" };
   }
-  var k = url.origin + "/__edge/v/" + ch;
-  var recentlyValid = Boolean(await caches.default.match(k));
-  if (isJwtVerifyEnabled(env)) {
+  var jwtUserId = "";
+  var jwtMode = isJwtVerifyEnabled(env);
+  if (jwtMode) {
     var v = await verifyJwtToken(env, cred);
-    if (!v.valid) return false;
-    if (recentlyValid) return true;
-    try {
-      var meResp = await fetch(new URL("/api/me", new URL(env.ORIGIN)).toString(), {
-        headers: { "authorization": "Bearer " + cred },
-        cf: { cacheTtl: 0 },
-      });
-      if (meResp.ok) {
-        await markValid(env, request, url);
-        return true;
-      }
-      if (isOriginDownStatus(meResp.status)) return true;
-      return false;
-    } catch (e) {
-      return true;
-    }
+    if (!v.valid) return { valid: false, reason: v.reason };
+    jwtUserId = v.userId || "";
   }
-  return recentlyValid;
+
+  var k = url.origin + "/__edge/v/" + ch;
+  var cachedResp = await caches.default.match(k);
+  if (cachedResp) {
+    try {
+      var cached = await cachedResp.json();
+      if (cached && typeof cached === "object" && typeof cached.userId === "string" && cached.userId) {
+        return {
+          valid: true,
+          userId: cached.userId,
+          type: cached.type || "",
+          isAdmin: Boolean(cached.isAdmin),
+          accessAllLibraries: Boolean(cached.accessAllLibraries),
+          tokenHash: ch
+        };
+      }
+    } catch (e) {}
+  }
+
+  try {
+    var meResp = await fetch(new URL("/api/me", new URL(env.ORIGIN)).toString(), {
+      headers: { "authorization": "Bearer " + cred },
+      cf: { cacheTtl: 0 },
+    });
+    if (meResp.ok) {
+      var me = await meResp.json();
+      var ident = identityFromMePayload(me, jwtUserId || ch);
+      await storeIdentityCache(url, ch, ident);
+      return {
+        valid: true,
+        userId: ident.userId,
+        type: ident.type,
+        isAdmin: ident.isAdmin,
+        accessAllLibraries: ident.accessAllLibraries,
+        tokenHash: ch
+      };
+    }
+    if (isOriginDownStatus(meResp.status) && jwtMode) {
+      return {
+        valid: true,
+        userId: jwtUserId || ch,
+        type: "",
+        isAdmin: false,
+        accessAllLibraries: false,
+        tokenHash: ch,
+        originDown: true
+      };
+    }
+    return { valid: false, reason: "origin_rejected_" + meResp.status };
+  } catch (e) {
+    if (jwtMode) {
+      return {
+        valid: true,
+        userId: jwtUserId || ch,
+        type: "",
+        isAdmin: false,
+        accessAllLibraries: false,
+        tokenHash: ch,
+        originDown: true
+      };
+    }
+    return { valid: false, reason: "origin_unreachable" };
+  }
+}
+
+async function isCredentialValid(env, request, url) {
+  var ident = await resolveIdentity(env, request, url);
+  return Boolean(ident && ident.valid);
 }
 
 // ---------- edge cache for Web UI assets (HTML/CSS/JS), covers, static & progress-aware metadata ----------
@@ -505,11 +585,15 @@ async function getProgressEpoch(env, cache, base, user) {
   return Math.max(local, remote);
 }
 
-async function bumpProgressEpoch(env, request, url, base) {
+async function bumpProgressEpoch(env, request, url, base, userId) {
   try {
     var cred = credential(request, url);
     if (!cred) return;
-    var user = userOf(cred) || (await sha16(cred));
+    var user = userId || "";
+    if (!user) {
+      var ident = await resolveIdentity(env, request, url);
+      user = (ident && ident.valid && (ident.userId || ident.tokenHash)) || (await sha16(cred));
+    }
     if (!user) return;
     var now = String(Date.now());
     await caches.default.put(base + "pepoch/" + user, new Response(now, { headers: { "cache-control": "max-age=86400" } }));
@@ -517,7 +601,7 @@ async function bumpProgressEpoch(env, request, url, base) {
   } catch (e) {}
 }
 
-async function store(key, resp, ttl, kind) {
+async function store(key, resp, ttl, kind, fetchedAt) {
   try {
     if (kind === "html") {
       var ct = (resp.headers.get("content-type") || "").toLowerCase();
@@ -525,7 +609,7 @@ async function store(key, resp, ttl, kind) {
     }
     var h = new Headers(resp.headers);
     h.delete("set-cookie"); h.delete("content-encoding"); h.delete("content-length");
-    h.set("x-cached-at", String(Date.now()));
+    h.set("x-cached-at", String(typeof fetchedAt === "number" ? fetchedAt : Date.now()));
     h.set("cache-control", "max-age=" + ttl);
     applySecurityHeaders(h);
     await caches.default.put(key, new Response(resp.body, { status: 200, headers: h }));
@@ -547,8 +631,9 @@ function tag(request, hit, label) {
 async function refresh(request, env, url, key, ttl, kind) {
   try {
     var origin = new URL(env.ORIGIN);
+    var fetchStartedAt = Date.now();
     var r = await fetch(new Request(new URL(url.pathname + url.search, origin).toString(), { method: "GET", headers: request.headers }), { redirect: "manual" });
-    if (r.status === 200) await store(key, r, ttl, kind);
+    if (r.status === 200) await store(key, r, ttl, kind, fetchStartedAt);
     else if (r.status === 401 || r.status === 403 || r.status === 404) await caches.default.delete(key);
   } catch (e) {}
 }
@@ -556,14 +641,16 @@ async function refresh(request, env, url, key, ttl, kind) {
 async function edgeLookup(request, env, ctx, url, cp, kind) {
   var out = { res: null, fill: null, fallback: null };
   try {
-    var jwtMode = isJwtVerifyEnabled(env);
-    var isPublicKind = (kind === "asset" || kind === "html" || kind === "rss" || (kind === "cover" && !jwtMode));
+    var isPublicKind = (kind === "asset" || kind === "html" || kind === "rss");
     var cred = credential(request, url);
     if (!cred && !isPublicKind) return out;
-    var ch = cred ? await sha16(cred) : "";
+    var ident = cred ? await resolveIdentity(env, request, url) : null;
+    if (!isPublicKind && (!ident || !ident.valid)) return out;
+    var valid = isPublicKind ? true : Boolean(ident && ident.valid);
     var cache = caches.default, base = url.origin + "/__edge/";
-    var user = cred ? (userOf(cred) || ch) : "anon";
-    var prefix = kind === "cover" ? "c|"
+    var user = (ident && ident.valid) ? (ident.userId || ident.tokenHash) : "anon";
+    var coverPrefix = (ident && ident.valid && ident.accessAllLibraries) ? "c|all|" : ("c|u|" + user + "|");
+    var prefix = kind === "cover" ? coverPrefix
       : (kind === "asset" ? "a|"
       : (kind === "rss" ? "r|"
       : (kind === "html" ? "h|" + url.pathname + "|"
@@ -582,12 +669,11 @@ async function edgeLookup(request, env, ctx, url, cp, kind) {
       : (kind === "pjson" ? num(env.PJSON_SWR_S, 600) : num(env.JSON_SWR_S, 3600))));
     out.fill = { key: key, ttl: fresh + swr + 60, kind: kind };
     var parts = await Promise.all([
-      isPublicKind ? Promise.resolve(true) : isCredentialValid(env, request, url),
       cache.match(key),
       kind === "asset" ? Promise.resolve(0) : getEpoch(env, cache, base),
       kind === "pjson" ? getProgressEpoch(env, cache, base, user) : Promise.resolve(0)
     ]);
-    var valid = parts[0], hit = parts[1], epoch = Math.max(parts[2], parts[3]);
+    var hit = parts[0], epoch = Math.max(parts[1], parts[2]);
     if (valid && hit) {
       out.fallback = hit;
       var at = parseInt(hit.headers.get("x-cached-at") || "0", 10);
@@ -924,12 +1010,16 @@ async function learnSessionData(env, s, request, url) {
     if (!sid || !item || !Array.isArray(s.audioTracks)) return;
     var cred = request && url ? credential(request, url) : "";
     var tokenHash = cred ? await sha16(cred) : "";
-    var userId = String((s && s.userId) || (cred ? userOf(cred) : "") || "");
+    var userId = String((s && s.userId) || "");
     if (isJwtVerifyEnabled(env) && cred) {
       var v = await verifyJwtToken(env, cred);
       if (!v.valid) return;
-      userId = v.userId || userId;
+      userId = userId || v.userId || "";
       tokenHash = v.tokenHash || tokenHash;
+    }
+    if (!userId && cred && request && url) {
+      var ident = await resolveIdentity(env, request, url);
+      if (ident && ident.valid && ident.userId) userId = ident.userId;
     }
     var country = (request && request.cf && request.cf.country) ? String(request.cf.country) : "";
     var curTime = (s && typeof s.currentTime === "number") ? s.currentTime : 0;
@@ -1206,7 +1296,6 @@ async function serveDownloadFromCacheIfPresent(request, env, ctx, url, itemId, i
     var t = null;
     if (ino && mapObj.byIno && mapObj.byIno[ino]) t = mapObj.byIno[ino];
     else if (filename && mapObj.byFile && mapObj.byFile[filename]) t = mapObj.byFile[filename];
-    else if (mapObj.count === 1) t = { key: itemId + "/track-1", mime: "", filename: filename || "" };
     if (!t) return null;
 
     return await buildR2TrackResponse(request, env, ctx, t, isExplicitDownload);
@@ -1252,7 +1341,13 @@ async function handleFetch(request, env, ctx, url, cp, isLoginPost, loginCheck) 
     var origin = new URL(env.ORIGIN);
 
     if (cp === "/__abs-cache/status" && request.method === "GET") {
-      if (!(await isCredentialValid(env, request, url))) return new Response("Unauthorized", { status: 401 });
+      var statusIdent = await resolveIdentity(env, request, url);
+      if (!statusIdent || !statusIdent.valid) return new Response("Unauthorized", { status: 401 });
+      if (!statusIdent.isAdmin) {
+        var forbidHeaders = new Headers({ "content-type": "text/plain" });
+        applySecurityHeaders(forbidHeaders);
+        return new Response("Forbidden: admin access required", { status: 403, headers: forbidHeaders });
+      }
       var st = await getR2State(env, true);
       var lim = getLimits(env);
       var stHeaders = new Headers({ "content-type": "application/json" });
@@ -1351,6 +1446,7 @@ async function handleFetch(request, env, ctx, url, cp, isLoginPost, loginCheck) 
     var target = new URL(p + url.search, origin);
     var resp = null;
     var fetchErr = null;
+    var fetchStartedAt = Date.now();
     try {
       resp = await fetch(new Request(target.toString(), request), { redirect: "manual" });
     } catch (e) {
@@ -1424,19 +1520,19 @@ async function handleFetch(request, env, ctx, url, cp, isLoginPost, loginCheck) 
         && cp.indexOf("/api/") === 0 && resp.status < 400 && !NOBUMP.test(cp)) {
       ctx.waitUntil(bumpEpoch(env, url.origin + "/__edge/"));
     }
-    if (cp.indexOf("/api/") === 0 && resp.status >= 200 && resp.status < 300 && !isLogout) {
-      ctx.waitUntil(markValid(env, request, url));
+    if (request.method === "GET" && cp === "/api/me" && resp.status === 200 && !isLogout) {
+      ctx.waitUntil(cacheIdentityFromMeResponse(env, request, url, resp.clone()));
     }
     var filled = false;
     if (lookup && lookup.fill && resp.status === 200) {
       if (lookup.fill.kind === "html") {
         var ct = (resp.headers.get("content-type") || "").toLowerCase();
         if (ct.indexOf("text/html") !== -1 || ct.indexOf("javascript") !== -1) {
-          ctx.waitUntil(store(lookup.fill.key, resp.clone(), lookup.fill.ttl, lookup.fill.kind));
+          ctx.waitUntil(store(lookup.fill.key, resp.clone(), lookup.fill.ttl, lookup.fill.kind, fetchStartedAt));
           filled = true;
         }
       } else {
-        ctx.waitUntil(store(lookup.fill.key, resp.clone(), lookup.fill.ttl, lookup.fill.kind));
+        ctx.waitUntil(store(lookup.fill.key, resp.clone(), lookup.fill.ttl, lookup.fill.kind, fetchStartedAt));
         filled = true;
       }
     }
