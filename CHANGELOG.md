@@ -4,6 +4,17 @@ All notable changes and architectural milestones of `abs-edge-cache` are documen
 
 ---
 
+## [1.1.2] - 2026-12-21
+
+### Fixed
+- **Audiobookshelf v3.0.0 Next.js Web UI Parity:**
+  - `store()` and `handleFetch()` now respect origin `Cache-Control: private`, `no-store`, `no-cache`, and `Set-Cookie` headers on HTML responses via `isHtmlCacheable()`, preventing Next.js SSR pages from being cached across users.
+  - Explicitly bypasses Next.js React Server Component (`RSC: 1` / `?_rsc=`) navigation requests in `classify()`.
+  - Updated `APP_PATH` and `STATIC_ASSET_RE` from legacy `/_nuxt/` to `/_next/` (`/_next/static/`).
+  - Classified `/_next/image` as `"cover"` in `classify()` so Next.js-optimized Web UI covers are cached with the same per-user / `canShareCovers` isolation as `/api/items/:id/cover`.
+
+---
+
 ## [1.1.1] - 2026-12-01
 
 ### Security

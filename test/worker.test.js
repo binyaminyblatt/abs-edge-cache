@@ -1102,3 +1102,94 @@ test("offline progress queue skips stale entries and falls back to PATCH /api/me
   assert.equal(replayed[0].method, "PATCH");
   assert.ok(replayed[0].url.endsWith("/api/me/progress/b1"));
 });
+
+test("v3 Next.js parity: skips private/no-store SSR HTML and RSC, caches _next/static and isolates _next/image", async () => {
+  let ssrCalls = 0;
+  let rscCalls = 0;
+  let staticCalls = 0;
+  installGlobals(async (req, opts) => {
+    const url = typeof req === "string" ? req : req.url;
+    const hdrs = typeof req === "string" ? new Headers(opts && opts.headers) : req.headers;
+    const auth = hdrs.get("authorization") || "";
+    if (url.endsWith("/api/me")) {
+      if (auth === "Bearer restricted-a") {
+        return new Response(JSON.stringify({ id: "ra", type: "user", permissions: { accessAllLibraries: false } }), { status: 200 });
+      }
+      if (auth === "Bearer restricted-b") {
+        return new Response(JSON.stringify({ id: "rb", type: "user", permissions: { accessAllLibraries: false } }), { status: 200 });
+      }
+      return new Response("Unauthorized", { status: 401 });
+    }
+    if (url.includes("/audiobookshelf/library/lib1") && url.includes("_rsc=")) {
+      rscCalls++;
+      return new Response("0:[\"rsc\"]", { status: 200, headers: { "content-type": "text/x-component" } });
+    }
+    if (url.endsWith("/audiobookshelf/login")) {
+      ssrCalls++;
+      return new Response("<html>login</html>", {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "private, no-cache, no-store, max-age=0, must-revalidate",
+          "set-cookie": "theme=dark; Path=/"
+        }
+      });
+    }
+    if (url.endsWith("/audiobookshelf/_next/static/chunks/app.js")) {
+      staticCalls++;
+      return new Response("console.log('ok')", { status: 200, headers: { "content-type": "application/javascript" } });
+    }
+    if (url.includes("/audiobookshelf/_next/image")) {
+      if (auth === "Bearer restricted-b") return new Response("Forbidden", { status: 403 });
+      return new Response("WEBP-DATA", { status: 200, headers: { "content-type": "image/webp" } });
+    }
+    return new Response("ok", { status: 200 });
+  });
+
+  const env = makeEnv();
+  const ctx = makeCtx();
+
+  // 1. SSR HTML with Cache-Control: private, no-store + Set-Cookie must NOT be cached
+  const ssr1 = await worker.fetch(new Request("https://edge.example.com/audiobookshelf/login", {
+    headers: { accept: "text/html" }
+  }), env, ctx);
+  await ctx.flush();
+  assert.equal(ssr1.status, 200);
+  assert.equal(ssr1.headers.get("x-abs-cache"), null);
+  const ssr2 = await worker.fetch(new Request("https://edge.example.com/audiobookshelf/login", {
+    headers: { accept: "text/html" }
+  }), env, ctx);
+  assert.equal(ssr2.headers.get("x-abs-cache"), null);
+  assert.equal(ssrCalls, 2);
+
+  // 2. RSC navigation request must NOT be cached
+  await worker.fetch(new Request("https://edge.example.com/audiobookshelf/library/lib1?_rsc=abc", {
+    headers: { accept: "text/html", rsc: "1" }
+  }), env, ctx);
+  await ctx.flush();
+  await worker.fetch(new Request("https://edge.example.com/audiobookshelf/library/lib1?_rsc=abc", {
+    headers: { accept: "text/html", rsc: "1" }
+  }), env, ctx);
+  assert.equal(rscCalls, 2);
+
+  // 3. /_next/static/* assets are cached as shared assets
+  const st1 = await worker.fetch(new Request("https://edge.example.com/audiobookshelf/_next/static/chunks/app.js"), env, ctx);
+  await ctx.flush();
+  assert.equal(st1.headers.get("x-abs-cache"), "MISS");
+  const st2 = await worker.fetch(new Request("https://edge.example.com/audiobookshelf/_next/static/chunks/app.js"), env, ctx);
+  assert.equal(st2.headers.get("x-abs-cache"), "HIT");
+  assert.equal(staticCalls, 1);
+
+  // 4. /_next/image isolates restricted users just like /api/items/:id/cover
+  const imgA = await worker.fetch(new Request("https://edge.example.com/audiobookshelf/_next/image?url=%2Fapi%2Fitems%2Fb1%2Fcover&w=256&q=75", {
+    headers: { authorization: "Bearer restricted-a" }
+  }), env, ctx);
+  await ctx.flush();
+  assert.equal(imgA.status, 200);
+  assert.equal(imgA.headers.get("x-abs-cache"), "MISS");
+
+  const imgB = await worker.fetch(new Request("https://edge.example.com/audiobookshelf/_next/image?url=%2Fapi%2Fitems%2Fb1%2Fcover&w=256&q=75", {
+    headers: { authorization: "Bearer restricted-b" }
+  }), env, ctx);
+  assert.equal(imgB.status, 403);
+});
