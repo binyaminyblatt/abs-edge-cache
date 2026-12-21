@@ -16,11 +16,11 @@ const FILE_RE = /\.(mp3|m4b|m4a|flac|ogg|opus|aac|wav|jpg|jpeg|png|webp|m3u8|ts|
 const BLOCK_DOT = /\/\.(?!well-known\/)/;
 const BLOCK_PATH = /^\/(actuator|_vti|wp-|wordpress|phpmyadmin|cgi-bin|server-status|vendor\/|xmlrpc|boaform|HNAP1|ecp\/|owa\/|solr\/|jenkins|manager\/html)/i;
 const BLOCK_EXT = /\.(php\d?|aspx?|jsp|cgi|sql|bak|ini|ya?ml|conf|env|git|log|swp|tar|gz|zip)$/i;
-const APP_PATH = /^\/(api|public|s|hls|socket\.io|login|logout|status|ping|auth|feed|_next)(\/|$)/;
+const APP_PATH = /^\/(api|public|s|hls|socket\.io|login|logout|status|ping|auth|feed|_nuxt|_next)(\/|$)/;
 const NOBUMP = /^\/api\/(session|me|authorize|items\/[^/]+\/play)(\/|$)/;
 const PROGRESS_WRITE_RE = /^\/api\/(session(\/|$)|me\/progress(\/|$)|items\/[^/]+\/play(\/|$))/;
 const OFFLINE_PROGRESS_QUEUE_RE = /^\/api\/(session\/[^/]+\/(sync|close)|me\/progress(\/[^/]+)?)$/;
-const STATIC_ASSET_RE = /^\/_next\/static\/.+|\.(css|js|mjs|woff2?|ttf|otf|eot|svg|ico|webp|png|jpg|jpeg|gif|webmanifest|map)$/i;
+const STATIC_ASSET_RE = /^\/(_nuxt|_next\/static)\/.+|\.(css|js|mjs|woff2?|ttf|otf|eot|svg|ico|webp|png|jpg|jpeg|gif|webmanifest|map)$/i;
 const NON_HTML_PREFIX = /^\/(api|public|s|hls|socket\.io|auth|feed|logout|status|ping)(\/|$)/;
 
 const DEFAULT_MAX_BUCKET_BYTES = 9000000000;

@@ -1135,7 +1135,7 @@ test("v3 Next.js parity: skips private/no-store SSR HTML and RSC, caches _next/s
         }
       });
     }
-    if (url.endsWith("/audiobookshelf/_next/static/chunks/app.js")) {
+    if (url.endsWith("/audiobookshelf/_next/static/chunks/app.js") || url.endsWith("/audiobookshelf/_nuxt/app.js")) {
       staticCalls++;
       return new Response("console.log('ok')", { status: 200, headers: { "content-type": "application/javascript" } });
     }
@@ -1172,13 +1172,19 @@ test("v3 Next.js parity: skips private/no-store SSR HTML and RSC, caches _next/s
   }), env, ctx);
   assert.equal(rscCalls, 2);
 
-  // 3. /_next/static/* assets are cached as shared assets
+  // 3. Both /_next/static/* (v3) and /_nuxt/* (v2) assets are cached as shared assets
   const st1 = await worker.fetch(new Request("https://edge.example.com/audiobookshelf/_next/static/chunks/app.js"), env, ctx);
   await ctx.flush();
   assert.equal(st1.headers.get("x-abs-cache"), "MISS");
   const st2 = await worker.fetch(new Request("https://edge.example.com/audiobookshelf/_next/static/chunks/app.js"), env, ctx);
   assert.equal(st2.headers.get("x-abs-cache"), "HIT");
   assert.equal(staticCalls, 1);
+
+  const nuxt1 = await worker.fetch(new Request("https://edge.example.com/audiobookshelf/_nuxt/app.js"), env, ctx);
+  await ctx.flush();
+  assert.equal(nuxt1.headers.get("x-abs-cache"), "MISS");
+  const nuxt2 = await worker.fetch(new Request("https://edge.example.com/audiobookshelf/_nuxt/app.js"), env, ctx);
+  assert.equal(nuxt2.headers.get("x-abs-cache"), "HIT");
 
   // 4. /_next/image isolates restricted users just like /api/items/:id/cover
   const imgA = await worker.fetch(new Request("https://edge.example.com/audiobookshelf/_next/image?url=%2Fapi%2Fitems%2Fb1%2Fcover&w=256&q=75", {
