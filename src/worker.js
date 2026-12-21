@@ -16,11 +16,11 @@ const FILE_RE = /\.(mp3|m4b|m4a|flac|ogg|opus|aac|wav|jpg|jpeg|png|webp|m3u8|ts|
 const BLOCK_DOT = /\/\.(?!well-known\/)/;
 const BLOCK_PATH = /^\/(actuator|_vti|wp-|wordpress|phpmyadmin|cgi-bin|server-status|vendor\/|xmlrpc|boaform|HNAP1|ecp\/|owa\/|solr\/|jenkins|manager\/html)/i;
 const BLOCK_EXT = /\.(php\d?|aspx?|jsp|cgi|sql|bak|ini|ya?ml|conf|env|git|log|swp|tar|gz|zip)$/i;
-const APP_PATH = /^\/(api|public|s|hls|socket\.io|login|logout|status|ping|auth|feed|_nuxt)(\/|$)/;
+const APP_PATH = /^\/(api|public|s|hls|socket\.io|login|logout|status|ping|auth|feed|_nuxt|_next)(\/|$)/;
 const NOBUMP = /^\/api\/(session|me|authorize|items\/[^/]+\/play)(\/|$)/;
 const PROGRESS_WRITE_RE = /^\/api\/(session(\/|$)|me\/progress(\/|$)|items\/[^/]+\/play(\/|$))/;
 const OFFLINE_PROGRESS_QUEUE_RE = /^\/api\/(session\/[^/]+\/(sync|close)|me\/progress(\/[^/]+)?)$/;
-const STATIC_ASSET_RE = /^\/_nuxt\/.+|\.(css|js|mjs|woff2?|ttf|otf|eot|svg|ico|webp|png|jpg|jpeg|gif|webmanifest|map)$/i;
+const STATIC_ASSET_RE = /^\/(_nuxt|_next\/static)\/.+|\.(css|js|mjs|woff2?|ttf|otf|eot|svg|ico|webp|png|jpg|jpeg|gif|webmanifest|map)$/i;
 const NON_HTML_PREFIX = /^\/(api|public|s|hls|socket\.io|auth|feed|logout|status|ping)(\/|$)/;
 
 const DEFAULT_MAX_BUCKET_BYTES = 9000000000;
@@ -551,10 +551,11 @@ function normQuery(url) {
 
 function classify(cp, search, request) {
   if (/^\/feed\/[^/]+$/.test(cp)) return "rss";
-  if (/^\/api\/items\/[^/]+\/cover$/.test(cp) || /^\/api\/authors\/[^/]+\/image$/.test(cp)) return "cover";
+  if (/^\/api\/items\/[^/]+\/cover$/.test(cp) || /^\/api\/authors\/[^/]+\/image$/.test(cp) || cp === "/_next/image") return "cover";
   if (cp.indexOf("/api/") !== 0 && !NON_HTML_PREFIX.test(cp)) {
     if (cp === "/sw.js") return "html";
     if (STATIC_ASSET_RE.test(cp)) return "asset";
+    if (request.headers.get("rsc") === "1" || /[?&]_rsc=/.test(search)) return null;
     var accept = request.headers.get("accept") || "";
     if (accept.indexOf("text/html") !== -1) return "html";
   }
@@ -615,12 +616,18 @@ async function bumpProgressEpoch(env, request, url, base, userId) {
   } catch (e) {}
 }
 
+function isHtmlCacheable(resp) {
+  var ct = (resp.headers.get("content-type") || "").toLowerCase();
+  if (ct.indexOf("text/html") === -1 && ct.indexOf("javascript") === -1) return false;
+  var cc = (resp.headers.get("cache-control") || "").toLowerCase();
+  if (/(?:^|[,\s])(private|no-store|no-cache)(?:$|[,\s=])/i.test(cc)) return false;
+  if (resp.headers.has("set-cookie")) return false;
+  return true;
+}
+
 async function store(key, resp, ttl, kind, fetchedAt) {
   try {
-    if (kind === "html") {
-      var ct = (resp.headers.get("content-type") || "").toLowerCase();
-      if (ct.indexOf("text/html") === -1 && ct.indexOf("javascript") === -1) return false;
-    }
+    if (kind === "html" && !isHtmlCacheable(resp)) return false;
     var h = new Headers(resp.headers);
     h.delete("set-cookie"); h.delete("content-encoding"); h.delete("content-length");
     h.set("x-cached-at", String(typeof fetchedAt === "number" ? fetchedAt : Date.now()));
@@ -1620,8 +1627,7 @@ async function handleFetch(request, env, ctx, url, cp, isLoginPost, loginCheck) 
     var filled = false;
     if (lookup && lookup.fill && resp.status === 200) {
       if (lookup.fill.kind === "html") {
-        var ct = (resp.headers.get("content-type") || "").toLowerCase();
-        if (ct.indexOf("text/html") !== -1 || ct.indexOf("javascript") !== -1) {
+        if (isHtmlCacheable(resp)) {
           ctx.waitUntil(store(lookup.fill.key, resp.clone(), lookup.fill.ttl, lookup.fill.kind, fetchStartedAt));
           filled = true;
         }
