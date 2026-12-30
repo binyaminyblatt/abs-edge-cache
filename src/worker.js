@@ -1545,19 +1545,12 @@ async function handleFetch(request, env, ctx, url, cp, isLoginPost, loginCheck) 
     var reqCloneForOffline = isProgressWrite ? request.clone() : null;
 
     var target = new URL(p + url.search, origin);
-    var fwdReq;
+    var fwdReq = new Request(target.toString(), request);
     var reqOriginHdr = request.headers.get("origin");
     if (reqOriginHdr && reqOriginHdr === url.origin) {
-      var fwdHeaders = new Headers(request.headers);
+      var fwdHeaders = new Headers(fwdReq.headers);
       fwdHeaders.set("origin", origin.origin);
-      fwdReq = new Request(target.toString(), {
-        method: request.method,
-        headers: fwdHeaders,
-        body: (request.method === "GET" || request.method === "HEAD") ? undefined : request.body,
-        redirect: "manual"
-      });
-    } else {
-      fwdReq = new Request(target.toString(), request);
+      fwdReq = new Request(fwdReq, { headers: fwdHeaders });
     }
     var resp = null;
     var fetchErr = null;
