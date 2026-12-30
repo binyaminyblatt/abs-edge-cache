@@ -1199,3 +1199,30 @@ test("v3 Next.js parity: skips private/no-store SSR HTML and RSC, caches _next/s
   }), env, ctx);
   assert.equal(imgB.status, 403);
 });
+
+test("rewrites same-origin Origin header to ORIGIN so Next.js Server Actions pass CSRF check", async () => {
+  const seenOrigins = [];
+  installGlobals(async (req, opts) => {
+    const hdrs = typeof req === "string" ? new Headers(opts && opts.headers) : req.headers;
+    seenOrigins.push(hdrs.get("origin"));
+    return new Response("0:{}", { status: 200 });
+  });
+
+  const env = makeEnv();
+  // Same-origin Server Action POST from proxy domain -> rewritten to ORIGIN
+  const okRes = await worker.fetch(new Request("https://edge.example.com/audiobookshelf/library/lib1/series", {
+    method: "POST",
+    headers: { origin: "https://edge.example.com", "next-action": "abc123" },
+    body: "[]"
+  }), env, makeCtx());
+  assert.equal(okRes.status, 200);
+  assert.equal(seenOrigins[0], "https://origin.example.com");
+
+  // Cross-origin POST -> Origin is NOT rewritten (preserves CSRF protection)
+  await worker.fetch(new Request("https://edge.example.com/audiobookshelf/library/lib1/series", {
+    method: "POST",
+    headers: { origin: "https://evil.example.com", "next-action": "abc123" },
+    body: "[]"
+  }), env, makeCtx());
+  assert.equal(seenOrigins[1], "https://evil.example.com");
+});

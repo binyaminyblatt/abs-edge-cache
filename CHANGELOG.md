@@ -4,6 +4,13 @@ All notable changes and architectural milestones of `abs-edge-cache` are documen
 
 ---
 
+## [1.1.3] - 2026-12-30
+
+### Fixed
+- **Next.js Server Actions CSRF Header Mismatch (React Error #441 on Series/Library Pages):** When proxying same-origin browser requests (`Origin === url.origin`), `handleFetch()` now rewrites the upstream `Origin` header to `ORIGIN`'s origin so Next.js Server Actions (`POST` with `Next-Action`) do not fail with `x-forwarded-host does not match origin` on custom proxy domains (`abook.live`, `audiobooks.blattfam.fun`). Cross-origin `Origin` headers are left untouched to preserve CSRF protection.
+
+---
+
 ## [1.1.2] - 2026-12-21
 
 ### Fixed
